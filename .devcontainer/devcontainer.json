@@ -1,0 +1,13 @@
+{
+  "image": "mcr.microsoft.com/devcontainers/python:3.13",
+  "forwardPorts": [
+    8080
+  ],
+  "portsAttributes": {
+    "8080": {
+      "label": "server",
+      "onAutoForward": "silent"
+    }
+  },
+  "postStartCommand": "nohup python3 .devcontainer/server.py > /tmp/server.log 2>&1 &"
+}
