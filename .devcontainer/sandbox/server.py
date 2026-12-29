@@ -1,7 +1,7 @@
 import base64
 import json
 import os
-import queue
+import select
 import signal
 import subprocess
 import threading
@@ -9,9 +9,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
-CHUNK_BYTES = 65536
-DRAIN_SECONDS = 0.2
 PING_SECONDS = 10
+PIPE_BYTES = 65536
 PORT = 8080
 
 ENVIRONMENT = {
@@ -19,6 +18,11 @@ ENVIRONMENT = {
     for name, value in os.environ.items()
     if not name.startswith(("CODESPACE", "GITHUB_", "GIT_"))
 }
+
+
+def discard(stream):
+    while stream.read1(PIPE_BYTES):
+        pass
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -40,14 +44,17 @@ class Handler(BaseHTTPRequestHandler):
         try:
             source = self.file().open("rb")
         except OSError as error:
-            self.answer(404 if isinstance(error, FileNotFoundError) else 400, str(error).encode())
+            self.answer(
+                404 if isinstance(error, FileNotFoundError) else 400,
+                str(error).encode(),
+            )
             return
         with source:
             self.send_response(200)
             self.send_header("content-type", "application/octet-stream")
             self.send_header("transfer-encoding", "chunked")
             self.end_headers()
-            while chunk := source.read(CHUNK_BYTES):
+            while chunk := source.read(PIPE_BYTES):
                 self.write(chunk)
             self.write(b"")
 
@@ -57,7 +64,7 @@ class Handler(BaseHTTPRequestHandler):
             self.file().parent.mkdir(parents=True, exist_ok=True)
             with self.file().open("wb") as target:
                 while left > 0:
-                    chunk = self.rfile.read(min(left, CHUNK_BYTES))
+                    chunk = self.rfile.read(min(left, PIPE_BYTES))
                     if not chunk:
                         raise ConnectionError("the upload ended early")
                     target.write(chunk)
@@ -86,43 +93,39 @@ class Handler(BaseHTTPRequestHandler):
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
         )
-        events = queue.Queue(maxsize=256)
-
-        def pump(name, stream):
-            while chunk := stream.read1(CHUNK_BYTES):
-                events.put({"type": name, "data": base64.b64encode(chunk).decode()})
-
-        pumps = [
-            threading.Thread(target=pump, args=("stdout", process.stdout), daemon=True),
-            threading.Thread(target=pump, args=("stderr", process.stderr), daemon=True),
-        ]
-
-        def finish():
-            code = process.wait()
-            for thread in pumps:
-                thread.join(DRAIN_SECONDS)
-            events.put({"type": "exit", "code": code if code >= 0 else 128 - code})
-
-        for thread in [*pumps, threading.Thread(target=finish, daemon=True)]:
-            thread.start()
+        streams = {process.stdout: "stdout", process.stderr: "stderr"}
         self.send_response(200)
         self.send_header("content-type", "application/x-ndjson")
         self.send_header("transfer-encoding", "chunked")
         self.end_headers()
-        try:
-            self.event(type="ping")
-            while True:
-                try:
-                    event = events.get(timeout=PING_SECONDS)
-                except queue.Empty:
-                    event = {"type": "ping"}
-                self.event(**event)
-                if event["type"] == "exit":
-                    break
-            self.write(b"")
-        except OSError:
-            self.close_connection = True
-            os.killpg(process.pid, signal.SIGKILL)
+        with open(os.pidfd_open(process.pid), "rb", buffering=0) as exited:
+            try:
+                self.event(type="ping")
+                ended = False
+                while not ended:
+                    ready = select.select([exited, *streams], [], [], PING_SECONDS)[0]
+                    ended = exited in ready
+                    if ended:
+                        ready = select.select(streams, [], [], 0)[0]
+                    elif not ready:
+                        self.event(type="ping")
+                    for stream in ready:
+                        if chunk := os.read(stream.fileno(), PIPE_BYTES):
+                            self.event(
+                                type=streams[stream],
+                                data=base64.b64encode(chunk).decode(),
+                            )
+                        else:
+                            del streams[stream]
+                code = process.wait()
+                self.event(type="exit", code=code if code >= 0 else 128 - code)
+                self.write(b"")
+            except OSError:
+                self.close_connection = True
+                os.killpg(process.pid, signal.SIGKILL)
+                process.wait()
+        for stream in streams:
+            threading.Thread(target=discard, args=(stream,), daemon=True).start()
 
 
 ThreadingHTTPServer(("0.0.0.0", PORT), Handler).serve_forever()
