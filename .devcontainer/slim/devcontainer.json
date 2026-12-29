@@ -1,0 +1,8 @@
+{
+  "name": "Sandcovery Sandbox",
+  "image": "python:3.13-slim",
+  "forwardPorts": [
+    8080
+  ],
+  "postStartCommand": "setsid nohup python3 .devcontainer/sandbox/server.py > /tmp/sandcovery.log 2>&1 < /dev/null & sleep 1"
+}
