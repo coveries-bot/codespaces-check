@@ -54,6 +54,7 @@ class Handler(BaseHTTPRequestHandler):
     def do_PUT(self):
         left = int(self.headers["content-length"])
         try:
+            self.file().parent.mkdir(parents=True, exist_ok=True)
             with self.file().open("wb") as target:
                 while left > 0:
                     chunk = self.rfile.read(min(left, CHUNK_BYTES))
@@ -109,6 +110,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("transfer-encoding", "chunked")
         self.end_headers()
         try:
+            self.event(type="ping")
             while True:
                 try:
                     event = events.get(timeout=PING_SECONDS)
