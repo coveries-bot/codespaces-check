@@ -12,6 +12,7 @@ from urllib.parse import parse_qs, urlsplit
 PING_SECONDS = 10
 PIPE_BYTES = 65536
 PORT = 8080
+DASH_NAMES = {"IFS", "OLDPWD", "OPTIND", "PPID", "PWD"}
 
 ENVIRONMENT = {
     name: value
@@ -84,6 +85,17 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         request = json.loads(self.rfile.read(int(self.headers["content-length"])))
+        refused = sorted(DASH_NAMES & request["env"].keys())
+        if refused:
+            self.close_connection = True
+            self.answer(
+                400,
+                (
+                    f"can't set {', '.join(refused)}, because its shell sets such "
+                    "names itself. Leave them out or rename them"
+                ).encode(),
+            )
+            return
         process = subprocess.Popen(
             ["/bin/sh", "-c", request["command"]],
             cwd=Path.home(),
